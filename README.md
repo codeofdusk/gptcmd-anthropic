@@ -1,7 +1,7 @@
 # Gptcmd-anthropic
 Gptcmd-anthropic adds support for [Anthropic](https://anthropic.com)'s Claude models to [Gptcmd](https://github.com/codeofdusk/gptcmd).
 
-[Python](https://python.org) 3.9 or later, Gptcmd 2.2.0 or later, and an [Anthropic API key](https://console.anthropic.com/account/keys) are required to use this package. Gptcmd-anthropic is available on PyPI, and can, for instance, be installed with `pip install gptcmd-anthropic` at a command line shell.
+[Python](https://python.org) 3.9 or later, Gptcmd 2.5.0 or later, and an [Anthropic API key](https://console.anthropic.com/account/keys) are required to use this package. Gptcmd-anthropic is available on PyPI, and can, for instance, be installed with `pip install gptcmd-anthropic` at a command line shell.
 
 ## Configuration
 To use Gptcmd-anthropic, you'll need to add a new account to your Gptcmd configuration or modify your default account. If no `api_key` is specified in your configuration, Gptcmd-anthropic uses the API key in the `ANTHROPIC_API_KEY` environment variable. An example configuration follows:
@@ -105,15 +105,29 @@ set output_config {{"effort": "{1?max}"}}
 
 Then, the `ct` command will enable thinking with the "max" reasoning level (by default, or specify the level to use as an argument to the macro).
 
-## Server-side tools
-Tools provided by Anthropic, such as web search, may be used. However, tool responses (such as search citations) are not currently stored, displayed, or passed back to the model.
+## Tools
 
-To search the web with Claude, you might wish to add a macro like this (the first argument specifies the maximum number of searches allowed, default 5) to the `[macros]` section of your Gptcmd configuration (if you also added the thinking macro, you might replace `account claude` in this macro to an invocation of that one, or add this `set` line to that macro):
+Gptcmd-anthropic supports Gptcmd's Python tools, as well as web search and web fetch, which run on Anthropic's servers. Search results, fetched pages, and citations are preserved in saved conversations; citations are not currently displayed directly in the Gptcmd interface.
 
-```
+To search the web with Claude, you might wish to add a macro like this (the first argument specifies the maximum number of searches allowed, default 5) to the `[macros]` section of your Gptcmd configuration (if you also added the thinking macro, you might replace `account claude` in this macro to an invocation of that one, or add this `tool` line to that macro):
+
+``` toml
 [macros]
 cw="""
 account claude
-set tools [{{"type": "web_search_20250305", "name": "web_search", "max_uses": {1?5}}}]
+tool web_search always {{"max_uses": {1?5}}}
 """
 ```
+
+Web fetch lets Claude read a web page or PDF whose URL appears in the
+conversation, such as one you mention or one that a search finds. To enable
+it, run `tool web_fetch always`. Like web search, it accepts
+[options](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-fetch-tool#tool-definition):
+for example, `tool web_fetch always {"max_content_tokens": 20000}` limits how
+much of each page Claude reads.
+
+With both tools, Claude filters what it finds by running code on Anthropic's
+servers before reading it. Models older than Claude 4.6 don't support this.
+With those models, or to keep requests eligible for zero data retention, set
+the `allowed_callers` option to `["direct"]`: for example,
+`tool web_search always {"allowed_callers": ["direct"]}`.

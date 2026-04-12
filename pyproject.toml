@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gptcmd-anthropic"
-version = "2.12.1"
+version = "3.0.0"
 authors = [
   { name="Bill Dengler", email="codeofdusk@gmail.com" },
 ]
@@ -17,7 +17,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "gptcmd>=2.2.0",
+    "gptcmd>=2.5.0",
     "anthropic>=0.88.0,<1.0.0",
     "backports.strenum>=1.3.1,<2.0.0; python_version < '3.11'",
 ]

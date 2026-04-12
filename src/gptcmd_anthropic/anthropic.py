@@ -7,26 +7,33 @@ License, v. 2.0. If a copy of the MPL was not distributed with this
 file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 
+import dataclasses
 import inspect
+import itertools
+import json
 import sys
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from decimal import Decimal
 from enum import auto
+from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional, Union
 
 import anthropic
 
 from gptcmd.config import ConfigError
 from gptcmd.llm import (
+    CompletionContext,
     CompletionError,
+    CompletionResponse,
     InvalidAPIParameterError,
     LLMProvider,
     LLMProviderFeature,
     LLMResponse,
 )
-from gptcmd.message import Image, Message, MessageRole
+from gptcmd.message import Image, Message, MessageRole, ToolCall
+from gptcmd.tools import ProviderTool
 
 if sys.version_info >= (3, 11):
     from enum import StrEnum
@@ -60,14 +67,104 @@ class _CacheSelection(NamedTuple):
     request_cache_active: bool
 
 
+_THINKING_TYPES = ("thinking", "redacted_thinking")
+# Claude's calls of tools that Anthropic runs
+_HOSTED_CALL_TYPES = ("server_tool_use", "mcp_tool_use")
+# Anthropic doesn't bill for refusals in these categories if Claude hadn't
+# written anything, though it still reports their tokens
+_UNBILLED_REFUSALS = (None, "cyber", "cryptanalysis", "general_harms")
+
+
+def _model_to_dict(value: Any) -> dict[str, Any]:
+    # Claude needs some fields back even if they're null, such as the title
+    # of a document that it cites
+    return value.model_dump(exclude_unset=True)
+
+
+def _readable(value: Any) -> Any:
+    "Leave out the parts of a tool's result that only Claude can read."
+    if isinstance(value, list):
+        return [_readable(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: _readable(item)
+        for key, item in value.items()
+        if item is not None
+        and not key.startswith("encrypted_")
+        and not (key == "data" and value.get("type") == "base64")
+    }
+
+
+def _caller_id(block: dict[str, Any]) -> Optional[str]:
+    "Return the ID of the code that made a tool call, if any did."
+    return (block.get("caller") or {}).get("tool_id")
+
+
+def _leave_out_calls(
+    contents: Sequence[list[dict[str, Any]]], ids: set[str]
+) -> None:
+    """
+    Remove tool calls, any that the code in them made, and all of their
+    results from the contents of consecutive messages. Thinking after a
+    removed call goes too, since it's only valid if nothing before it has
+    changed.
+    """
+    removed = ids | {
+        block["id"]
+        for content in contents
+        for block in content
+        if "id" in block and _caller_id(block) in ids
+    }
+    changed = False
+    for content in contents:
+        kept = []
+        for block in content:
+            if block.get("id", block.get("tool_use_id")) in removed:
+                changed = True
+            elif not changed or block["type"] not in _THINKING_TYPES:
+                kept.append(block)
+        content[:] = kept
+
+
+def _message_events(message: Any) -> Iterator[Any]:
+    "Describe a whole message with the events of a streamed one."
+    yield SimpleNamespace(type="message_start", message=message)
+    if message.stop_reason != "refusal":
+        for i, block in enumerate(message.content):
+            yield SimpleNamespace(
+                type="content_block_start", index=i, content_block=block
+            )
+            yield SimpleNamespace(type="content_block_stop", index=i)
+    yield SimpleNamespace(
+        type="message_delta", delta=message, usage=message.usage
+    )
+
+
 class AnthropicProvider(LLMProvider):
-    SUPPORTED_FEATURES = LLMProviderFeature.RESPONSE_STREAMING
+    SUPPORTED_FEATURES = (
+        LLMProviderFeature.RESPONSE_STREAMING | LLMProviderFeature.TOOL_CALLING
+    )
     _DEFAULT_CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral"}
     _MAX_CACHE_BREAKPOINTS = 4
     _MAX_CACHE_LOOKBACK_BLOCKS = 20
     # Weight is num_blocks * 1000 + total text chars; 8000 is roughly a
     # single-block message with 7000 text characters.
     _MIN_LARGE_CACHE_MESSAGE_WEIGHT = 8000
+    # The maximum number of times to continue a turn that Claude pauses
+    _MAX_PAUSES = 8
+    PROVIDER_TOOLS = (
+        ProviderTool(
+            "web_search",
+            {"type": "web_search_20260318", "name": "web_search"},
+            "Search the web for recent information.",
+        ),
+        ProviderTool(
+            "web_fetch",
+            {"type": "web_fetch_20260318", "name": "web_fetch"},
+            "Fetch the content of web pages and PDF documents.",
+        ),
+    )
 
     def __init__(
         self,
@@ -94,6 +191,8 @@ class AnthropicProvider(LLMProvider):
         self._models = {
             m.id: m.max_tokens for m in self._anthropic.models.list()
         }
+        # Claude's calls of Anthropic's tools that have no result yet, by ID
+        self._pending_calls: dict[str, ToolCall] = {}
         super().__init__(*args, **kwargs)
         self._stream = True
 
@@ -620,7 +719,7 @@ class AnthropicProvider(LLMProvider):
                 (
                     b
                     for b in reversed(msg["content"])
-                    if b["type"] not in ("thinking", "redacted_thinking")
+                    if b["type"] not in _THINKING_TYPES
                 ),
                 None,
             )
@@ -647,7 +746,11 @@ class AnthropicProvider(LLMProvider):
     def _cache_write_tokens_by_ttl(
         usage: Any,
         fallback_ttl: str = "5m",
-    ) -> dict[str, int]:
+        earlier: Optional[dict[str, int]] = None,
+    ) -> Optional[dict[str, int]]:
+        cache_write = usage.cache_creation_input_tokens
+        if cache_write == 0:
+            return {}
         cache_creation = getattr(usage, "cache_creation", None)
         if cache_creation is not None:
             fields = (
@@ -656,37 +759,49 @@ class AnthropicProvider(LLMProvider):
                 else cache_creation.model_dump()
             )
             res: dict[str, int] = {}
+            complete = True
             prefix = "ephemeral_"
             suffix = "_input_tokens"
             for name, tokens in fields.items():
                 if not name.startswith(prefix) or not name.endswith(suffix):
                     continue
+                if tokens is None:
+                    complete = False
+                    continue
                 ttl = name.removeprefix(prefix).removesuffix(suffix)
-                res[ttl] = res.get(ttl, 0) + (tokens or 0)
-            if res:
+                res[ttl] = tokens
+            if res and complete:
                 return res
 
-        cache_write = usage.cache_creation_input_tokens or 0
-        if cache_write:
-            return {fallback_ttl: cache_write}
-        return {}
+        if cache_write is None:
+            return None
+        # A streamed reply ends with only a total, which includes what had
+        # already been written when it started
+        res = dict(earlier or {})
+        later = cache_write - sum(res.values())
+        res[fallback_ttl] = res.get(fallback_ttl, 0) + later
+        return res
 
     @classmethod
     def _extract_usage(
         cls,
         resp: Any,
         fallback_cache_write_ttl: str = "5m",
-    ) -> tuple[Optional[int], dict[str, int], int, Optional[int]]:
+        earlier_cache_writes: Optional[dict[str, int]] = None,
+    ) -> tuple[
+        Optional[int], Optional[dict[str, int]], Optional[int], Optional[int]
+    ]:
         usage = resp.usage
         if usage is None:
-            return (None, {}, 0, None)
+            return (None, None, None, None)
         return (
             usage.input_tokens,
             cls._cache_write_tokens_by_ttl(
                 usage,
                 fallback_cache_write_ttl,
+                earlier_cache_writes,
             ),
-            usage.cache_read_input_tokens or 0,
+            usage.cache_read_input_tokens,
             usage.output_tokens,
         )
 
@@ -709,87 +824,180 @@ class AnthropicProvider(LLMProvider):
         messages.append(rendered_message)
         return len(messages) - 1
 
-    @staticmethod
-    def _render_assistant_message(role: str, blocks: Sequence[Any]) -> Message:
-        output = []
-        thinking_text = []
-        thinking_signature = []
-
-        for block in blocks:
-            if block.type == "text":
-                output.append(block.text)
-            elif block.type == "thinking":
-                if hasattr(block, "thinking"):
-                    thinking_text.append(block.thinking)
-                if hasattr(block, "signature"):
-                    thinking_signature.append(block.signature)
-
-        msg = Message(content="".join(output), role=role)
-        if thinking_text or thinking_signature:
-            meta = msg.metadata
-            if thinking_text:
-                meta["anthropic_thinking_text"] = "".join(thinking_text)
-            if thinking_signature:
-                meta["anthropic_thinking_signature"] = "".join(
-                    thinking_signature
-                )
-        return msg
-
     @classmethod
-    def _set_response_usage(
-        cls,
-        response: LLMResponse,
-        model: str,
-        usage: tuple[Optional[int], dict[str, int], int, Optional[int]],
-    ) -> None:
+    def _summarize_usage(
+        cls, model: str, usage: Sequence[Any]
+    ) -> tuple[Optional[int], Optional[int], Optional[Decimal]]:
+        """
+        Return the prompt tokens, sampled tokens, and cost of a request, as
+        far as they can be told from its usage (see _extract_usage).
+        """
         input_tokens, cache_write, cache_read, output_tokens = usage
-        response.sampled_tokens = output_tokens
         if input_tokens is None:
-            response.prompt_tokens = None
-            response.cost_in_cents = None
-            return
+            return (None, output_tokens, None)
+        cost_in_cents = None
+        if None not in (cache_write, cache_read, output_tokens):
+            cost_in_cents = cls._estimate_cost_in_cents(
+                model=model,
+                prompt_tokens=input_tokens,
+                cache_write_tokens=cache_write,
+                cache_read_tokens=cache_read,
+                sampled_tokens=output_tokens,
+            )
+        prompt_tokens = input_tokens + sum((cache_write or {}).values())
+        return (prompt_tokens, output_tokens, cost_in_cents)
 
-        response.prompt_tokens = input_tokens + sum(cache_write.values())
-        if output_tokens is None:
-            response.cost_in_cents = None
-            return
-
-        response.cost_in_cents = cls._estimate_cost_in_cents(
-            model=model,
-            prompt_tokens=input_tokens,
-            cache_write_tokens=cache_write,
-            cache_read_tokens=cache_read,
-            sampled_tokens=output_tokens,
+    @staticmethod
+    def _raise_refusal_error(stop_details: Any) -> None:
+        raise CompletionError(
+            getattr(stop_details, "explanation", None)
+            or "Anthropic refused the request"
         )
+
+    @staticmethod
+    def _incomplete_error(
+        stop_reason: Optional[str], block_types: list[str]
+    ) -> Optional[str]:
+        "Describe why a response can't be used as Claude left it, if so."
+        if stop_reason == "pause_turn":
+            return (
+                "Claude paused this response too many times. To let it"
+                " continue, try sending the thread again from here."
+            )
+        if stop_reason in ("tool_use", "end_turn") or not block_types:
+            # A request that only fills the prompt cache gets an empty
+            # response, so that isn't a mistake
+            return None
+        if "tool_use" in block_types or block_types[-1] in _HOSTED_CALL_TYPES:
+            return "Response was cut off during a tool call"
+        if block_types[-1] != "text" and stop_reason != "stop_sequence":
+            reason = f" ({stop_reason})" if stop_reason else ""
+            return f"Response was cut off before Claude could answer{reason}"
+        return None
 
     def _message_content_to_anthropic(
         self, msg: Message
     ) -> list[dict[str, Any]]:
-        content: list[dict[str, Any]] = []
-        if (
-            "anthropic_thinking_text" in msg.metadata
-            and "anthropic_thinking_signature" in msg.metadata
-        ):
-            content.append(
-                {
-                    "type": "thinking",
-                    "signature": msg.metadata["anthropic_thinking_signature"],
-                    "thinking": msg.metadata["anthropic_thinking_text"],
+        blocks = msg.metadata.get("anthropic_content_blocks")
+        if blocks is not None and msg.role == MessageRole.ASSISTANT:
+            # The message may have been edited, so send its text as it is now.
+            # Text that's still the same stays where Claude wrote it, since
+            # later thinking is only valid if nothing before it has changed.
+            text = msg.content
+            content = []
+            # Where any new text goes: in place of what it replaces, or else
+            # at the end, before any calls that are still to run
+            place = 0
+            replaced = False
+            for block in deepcopy(blocks):
+                if block["type"] == "text":
+                    replaced = not text.startswith(block["text"])
+                    if replaced:
+                        place = len(content)
+                        continue
+                    text = text.removeprefix(block["text"])
+                content.append(block)
+                if not (replaced or block["type"].endswith("tool_use")):
+                    place = len(content)
+            if text.strip():
+                last = content[place - 1] if place else {}
+                if last.get("type") == "text" and not last.get("citations"):
+                    # Some models can continue from the end of their own text,
+                    # so don't split it
+                    last["text"] += text
+                else:
+                    content.insert(place, {"type": "text", "text": text})
+            calls = {call.id: call for call in msg.tool_calls}
+            unfinished = {
+                b["id"]
+                for b in content
+                if b["type"] == "tool_use" and b["id"] not in calls
+            }
+            if "anthropic_container" not in msg.metadata:
+                # Code that has called tools can only run in its container,
+                # which a response that was cut short doesn't name
+                callers = {
+                    _caller_id(b)
+                    for b in content
+                    if b["type"] in _HOSTED_CALL_TYPES
                 }
+                answered = {b.get("tool_use_id") for b in content}
+                unfinished |= callers - answered - {None}
+            _leave_out_calls([content], unfinished)
+            for block in content:
+                if block["type"] == "tool_use":
+                    block["input"] = calls[block["id"]].arguments
+        else:
+            content = []
+            # How versions before 3.0.0 saved Claude's thinking
+            if (
+                "anthropic_thinking_text" in msg.metadata
+                and "anthropic_thinking_signature" in msg.metadata
+            ):
+                content.append(
+                    {
+                        "type": "thinking",
+                        "signature": msg.metadata[
+                            "anthropic_thinking_signature"
+                        ],
+                        "thinking": msg.metadata["anthropic_thinking_text"],
+                    }
+                )
+            content.append({"type": "text", "text": msg.content})
+            content.extend(
+                {
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": call.arguments,
+                }
+                for call in msg.tool_calls
             )
-        content.extend(
-            [
-                {"type": "text", "text": msg.content},
-                *[self.format_attachment(a) for a in msg.attachments],
-            ]
-        )
+        content.extend(self.format_attachment(a) for a in msg.attachments)
         return content
 
-    def _message_to_anthropic(self, msg: Message) -> dict[str, Any]:
-        return {
-            "role": msg.role,
-            "content": self._message_content_to_anthropic(msg),
-        }
+    def _messages_to_anthropic(
+        self, msg: Message, call_numbers: Iterator[int]
+    ) -> list[dict[str, Any]]:
+        res = []
+        for step in (*msg.steps, msg):
+            # Claude's own content blocks hold the results of the tools
+            # that Anthropic ran
+            native = "anthropic_content_blocks" in step.metadata
+            if not native:
+                # Claude is particular about the IDs of tool calls, so number
+                # those that another provider's model made
+                step = dataclasses.replace(
+                    step,
+                    tool_calls=[
+                        dataclasses.replace(
+                            call, id=f"gptcmd_{next(call_numbers)}"
+                        )
+                        for call in step.tool_calls
+                    ],
+                )
+            res.append(
+                {
+                    "role": step.role,
+                    "content": self._message_content_to_anthropic(step),
+                }
+            )
+            # Claude doesn't accept a failed call without an explanation
+            results = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": call.id,
+                    "content": (
+                        call.result or ("Tool failed" if call.is_error else "")
+                    ),
+                    "is_error": call.is_error,
+                }
+                for call in step.tool_calls
+                if not (native and call.hosted)
+            ]
+            if results:
+                res.append({"role": MessageRole.USER, "content": results})
+        return res
 
     def _collect_request_messages(
         self, messages: Sequence[Message]
@@ -800,11 +1008,11 @@ class AnthropicProvider(LLMProvider):
         set[int],
         set[int],
     ]:
-        anthropic_messages: list[dict[str, Any]] = []
+        # Each message with the Anthropic messages that represent it
+        rendered: list[tuple[Message, list[dict[str, Any]]]] = []
         system_text = ""
         force_cache_system = None
-        always_cache: set[int] = set()
-        never_cache: set[int] = set()
+        call_numbers = itertools.count(1)
 
         for msg in messages:
             if msg.role == MessageRole.SYSTEM:
@@ -824,20 +1032,90 @@ class AnthropicProvider(LLMProvider):
                     force_cache_system = False
                 continue
 
-            target_idx = self._append_message(
-                anthropic_messages,
-                self._message_to_anthropic(msg),
+            rendered.append(
+                (msg, self._messages_to_anthropic(msg, call_numbers))
             )
+
+        # Claude gives the result of a tool that Anthropic ran alongside one
+        # of ours in a later response of the same turn. Once the turn is over,
+        # it refuses the call if its result never arrived, along with anything
+        # that the code in such a call had called itself.
+        to_send = [message for _, span in rendered for message in span]
+        answered = {
+            block.get("tool_use_id")
+            for message in to_send
+            for block in message["content"]
+        }
+        turns = [
+            [message["content"] for _, span in turn for message in span]
+            for _, turn in itertools.groupby(
+                rendered, key=lambda item: item[0].role
+            )
+        ]
+        if rendered and rendered[-1][0].role == MessageRole.ASSISTANT:
+            # Claude is still in the middle of this one
+            turns.pop()
+        for turn in turns:
+            _leave_out_calls(
+                turn,
+                {
+                    block["id"]
+                    for content in turn
+                    for block in content
+                    if block["type"] in _HOSTED_CALL_TYPES
+                    and block["id"] not in answered
+                },
+            )
+
+        next_role = None
+        for message in reversed(to_send):
+            content = message["content"]
+            # Claude doesn't accept blank text. It can think again after
+            # calling a tool that Anthropic runs, though, and that thinking
+            # is only valid if nothing before it has changed, so what Claude
+            # wrote before such a call is left alone.
+            start = max(
+                (
+                    i
+                    for i, block in enumerate(content)
+                    if block["type"] in _HOSTED_CALL_TYPES
+                ),
+                default=0,
+            )
+            content[start:] = [
+                block
+                for block in content[start:]
+                if block["type"] != "text" or block["text"].strip()
+            ]
+            if next_role != MessageRole.USER:
+                # Claude can't continue from its thinking alone, so whatever
+                # it wrote next, it wrote without this
+                while content and content[-1]["type"] in _THINKING_TYPES:
+                    content.pop()
+            if content:
+                next_role = message["role"]
+
+        anthropic_messages: list[dict[str, Any]] = []
+        always_cache: set[int] = set()
+        never_cache: set[int] = set()
+        for msg, span in rendered:
+            targets = []
+            for message in span:
+                if message["content"]:
+                    targets.append(
+                        self._append_message(anthropic_messages, message)
+                    )
+            if not targets:
+                continue
 
             # Claude rejects consecutive messages with the same role, so
             # metadata needs to follow the rendered span rather than the
             # original message index.
             val = msg.metadata.get("anthropic_cache_breakpoint")
             if val is True:
-                always_cache.add(target_idx)
+                always_cache.add(targets[-1])
             elif val is False:
-                never_cache.add(target_idx)
-
+                never_cache.update(targets)
         return (
             anthropic_messages,
             system_text,
@@ -846,7 +1124,29 @@ class AnthropicProvider(LLMProvider):
             never_cache,
         )
 
-    def complete(self, messages: Sequence[Message]) -> LLMResponse:
+    def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        context: Optional[CompletionContext] = None,
+    ) -> LLMResponse:
+        return CompletionResponse(
+            self._generate, messages, self.active_tools, context
+        )
+
+    def _generate(self, messages: Sequence[Message]) -> LLMResponse:
+        return ClaudeResponse(self, messages)
+
+    def _send_request(self, messages: Sequence[Message]) -> tuple[Any, str]:
+        """
+        Return the API's reply to these messages (a stream of events or a
+        whole message), and how long cache writes last if it doesn't say.
+        """
+        # System messages are sent separately, so one at the end doesn't
+        # mean that Claude's turn is over
+        messages = sorted(
+            messages, key=lambda msg: msg.role != MessageRole.SYSTEM
+        )
         api_params = self.api_params.copy()
         user_cache_control = api_params.pop("cache_control", None)
         kwargs = {
@@ -862,11 +1162,33 @@ class AnthropicProvider(LLMProvider):
             always_cache,
             never_cache,
         ) = self._collect_request_messages(messages)
-        always_cache = {
-            i
-            for i in always_cache
-            if i < len(kwargs["messages"]) and kwargs["messages"][i]["content"]
-        }
+
+        tools = [
+            (
+                tool.data
+                if isinstance(tool, ProviderTool)
+                else {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                }
+            )
+            for tool in self.active_tools.values()
+        ]
+        if tools:
+            kwargs["tools"] = [*kwargs.get("tools", ()), *tools]
+        tool_choice = kwargs.get("tool_choice")
+        if (
+            messages
+            and messages[-1].tool_calls
+            and isinstance(tool_choice, dict)
+            and tool_choice.get("type") in ("any", "tool")
+        ):
+            # Claude has called a tool this turn. If it had to call one in
+            # each of its replies, it would never finish.
+            kwargs["tool_choice"] = {
+                k: v for k, v in tool_choice.items() if k != "name"
+            } | {"type": "auto"}
 
         should_cache_system = self._should_cache_system(
             system_text,
@@ -939,41 +1261,36 @@ class AnthropicProvider(LLMProvider):
                 "cache_control": effective_cache_control.copy()
             }
 
+        # The code that Claude runs, as it does to search the web, keeps its
+        # state in a container for the rest of a turn
+        turn = itertools.takewhile(
+            lambda msg: msg.role == MessageRole.ASSISTANT, reversed(messages)
+        )
+        container = next(
+            (
+                step.metadata["anthropic_container"]
+                for msg in turn
+                for step in (msg, *reversed(msg.steps))
+                if "anthropic_container" in step.metadata
+            ),
+            None,
+        )
+        if container:
+            extra_body = kwargs.get("extra_body") or {}
+            setting = extra_body.get("container", kwargs.get("container"))
+            if isinstance(setting, dict):
+                container = setting | {"id": container}
+            kwargs["extra_body"] = extra_body | {"container": container}
+
         fallback_cache_write_ttl = effective_cache_control.get("ttl", "5m")
         if not isinstance(fallback_cache_write_ttl, str):
             fallback_cache_write_ttl = "unknown"
 
         try:
-            resp = self._anthropic.messages.create(**kwargs)
+            reply = self._anthropic.messages.create(**kwargs)
         except anthropic.APIError as e:
             raise CompletionError(str(e)) from e
-
-        if isinstance(resp, anthropic.Stream):
-            return StreamedClaudeResponse(
-                resp,
-                self,
-                fallback_cache_write_ttl,
-            )
-
-        if resp.stop_reason == "refusal":
-            stop_details = getattr(resp, "stop_details", None)
-            if isinstance(stop_details, dict):
-                explanation = stop_details.get("explanation")
-            else:
-                explanation = getattr(stop_details, "explanation", None)
-            raise CompletionError(
-                explanation or "Anthropic refused the request"
-            )
-
-        res = LLMResponse(
-            message=self._render_assistant_message(resp.role, resp.content)
-        )
-        self._set_response_usage(
-            res,
-            resp.model,
-            self._extract_usage(resp, fallback_cache_write_ttl),
-        )
-        return res
+        return (reply, fallback_cache_write_ttl)
 
     def get_best_model(self):
         return "claude-opus-5-5"
@@ -990,7 +1307,9 @@ class AnthropicProvider(LLMProvider):
         }
 
     def validate_api_params(self, params):
-        special_opts = frozenset(("model", "messages", "stream", "system"))
+        special_opts = frozenset(
+            ("model", "messages", "stream", "system", "tools")
+        )
         valid_opts = (
             frozenset(
                 inspect.signature(
@@ -1032,104 +1351,229 @@ class AnthropicProvider(LLMProvider):
         return params
 
 
-class StreamedClaudeResponse(LLMResponse):
+class ClaudeResponse(LLMResponse):
+    """
+    Claude's response to a sequence of messages. Claude can pause a long
+    turn, such as one with many web searches, so the rest of it is requested
+    as this response is iterated.
+    """
+
     def __init__(
-        self,
-        backing_stream,
-        provider: AnthropicProvider,
-        fallback_cache_write_ttl: str = "5m",
+        self, provider: AnthropicProvider, messages: Sequence[Message]
     ):
-        self._stream = backing_stream
+        super().__init__(Message(content="", role=""))
         self._provider = provider
-        self._fallback_cache_write_ttl = fallback_cache_write_ttl
+        self._messages = messages
+        self._closed = False
         self._model: str = ""
-        self._prompt = 0
-        self._cache_write: dict[str, int] = {}
-        self._cache_read = 0
-        self._sampled = 0
-
-        message = Message(content="", role="")
-        super().__init__(message)
-
-    def _put_metadata(self, key: str, addition: str) -> None:
-        meta = self.message.metadata
-        meta[key] = meta.get(key, "") + addition
-
-    def _update_usage(self, usage_obj: Any) -> None:
-        self._prompt += getattr(usage_obj, "input_tokens", 0) or 0
-        for ttl, tokens in self._provider._cache_write_tokens_by_ttl(
-            usage_obj,
-            self._fallback_cache_write_ttl,
-        ).items():
-            self._cache_write[ttl] = self._cache_write.get(ttl, 0) + tokens
-        self._cache_read += (
-            getattr(usage_obj, "cache_read_input_tokens", 0) or 0
-        )
-        self._sampled += getattr(usage_obj, "output_tokens", 0) or 0
+        self._stop_reason: Optional[str] = None
+        # The latest counts for this request (see _extract_usage), each of
+        # which Claude reports as a running total
+        self._usage: Sequence[Any] = (None,) * 4
+        # The prompt tokens, sampled tokens, and cost of earlier requests
+        self._spent: tuple[Any, ...] = (0, 0, 0)
+        # The type of each content block that Claude has started
+        self._block_types: list[str] = []
+        # The content blocks to send back to Claude
+        self._blocks: list[dict[str, Any]] = []
+        # Claude's tool calls. Those of our tools are added to the message
+        # once Claude finishes its turn, so they don't run if it's cut short.
+        self._tool_calls: list[ToolCall] = []
+        self._reply, self._cache_write_ttl = provider._send_request(messages)
 
     def __iter__(self):
+        yield from self._read_reply()
+        for _ in range(self._provider._MAX_PAUSES):
+            if self._closed or self._stop_reason != "pause_turn":
+                break
+            # Claude paused a long turn, which it continues when it's sent
+            # what it has written so far
+            self._reply, self._cache_write_ttl = self._provider._send_request(
+                [*self._messages, self.message]
+            )
+            self._spent = (
+                self.prompt_tokens,
+                self.sampled_tokens,
+                self.cost_in_cents,
+            )
+            yield from self._read_reply()
+        if self._closed:
+            return
+        error = self._provider._incomplete_error(
+            self._stop_reason, self._block_types
+        )
+        if error:
+            yield ""
+            raise CompletionError(error)
+        self.message.tool_calls = self._tool_calls
+
+    def _events(self) -> Iterator[Any]:
+        "Yield the events of the latest reply."
+        if not isinstance(self._reply, anthropic.Stream):
+            yield from _message_events(self._reply)
+            return
         try:
-            for chunk in self._stream:
-                if hasattr(chunk, "usage"):
-                    self._update_usage(chunk.usage)
-                    self.prompt_tokens = self._prompt + sum(
-                        self._cache_write.values()
-                    )
-                    self.sampled_tokens = self._sampled
-                    if self._model:
-                        self.cost_in_cents = (
-                            self._provider.__class__._estimate_cost_in_cents(
-                                model=self._model,
-                                prompt_tokens=self._prompt,
-                                cache_write_tokens=self._cache_write,
-                                cache_read_tokens=self._cache_read,
-                                sampled_tokens=self.sampled_tokens,
-                            )
+            yield from self._reply
+        except Exception as e:
+            # If the connection is lost, SDKs before 2.17 raise an error from
+            # the HTTP library that they use
+            raise CompletionError(str(e) or repr(e)) from e
+
+    def _read_reply(self) -> Iterator[str]:
+        "Add the latest reply to this response, yielding its text."
+        self._stop_reason = None
+        # The blocks that haven't ended yet
+        blocks: dict[int, dict[str, Any]] = {}
+        for event in self._events():
+            if self._closed:
+                # Perhaps while this reply was being requested
+                return
+            if event.type == "message_start":
+                self._model = event.message.model
+                self.message.role = event.message.role
+                self._update_container(event.message)
+                self._update_usage(event.message, ended=False)
+            elif event.type == "message_delta":
+                # There can be more than one of these, and only one of them
+                # might have a stop reason
+                self._stop_reason = event.delta.stop_reason or (
+                    self._stop_reason
+                )
+                self._update_container(event.delta)
+                self._update_usage(event, ended=True)
+                if self._stop_reason == "refusal":
+                    details = event.delta.stop_details
+                    category = getattr(details, "category", None)
+                    if self._usage[-1] == 0 and category in _UNBILLED_REFUSALS:
+                        self.cost_in_cents = self._spent[-1]
+                    self._provider._raise_refusal_error(details)
+            elif event.type == "content_block_start":
+                block = blocks[event.index] = _model_to_dict(
+                    event.content_block
+                )
+                self._block_types.append(block["type"])
+                if block["type"] == "text":
+                    # Text is kept even if it's cut short
+                    self._blocks.append(block)
+                    if block.setdefault("text", ""):
+                        self.message.content += block["text"]
+                        yield block["text"]
+            elif event.type == "content_block_delta":
+                block = blocks[event.index]
+                delta = event.delta
+                if delta.type == "text_delta":
+                    block["text"] += delta.text
+                    self.message.content += delta.text
+                    yield delta.text
+                elif delta.type == "thinking_delta":
+                    # Redacted thinking has no text, but its deltas can say
+                    # how long it is
+                    if block["type"] == "thinking":
+                        block["thinking"] = (
+                            block.get("thinking", "") + delta.thinking
                         )
-                if chunk.type == "message_start":
-                    if hasattr(chunk.message, "model"):
-                        self._model = chunk.message.model
-                    if hasattr(chunk.message, "role"):
-                        self.message.role = chunk.message.role
-                    if hasattr(chunk.message, "usage"):
-                        self._update_usage(chunk.message.usage)
-                elif (
-                    chunk.type == "content_block_delta"
-                    and chunk.delta.type == "text_delta"
-                ):
-                    next_text = chunk.delta.text
-                    self.message.content += next_text
-                    yield next_text
-                elif (
-                    chunk.type == "content_block_delta"
-                    and chunk.delta.type == "thinking_delta"
-                ):
-                    self._put_metadata(
-                        "anthropic_thinking_text", chunk.delta.thinking
+                elif delta.type == "signature_delta":
+                    block["signature"] = (
+                        block.get("signature", "") + delta.signature
                     )
-                elif (
-                    chunk.type == "content_block_delta"
-                    and chunk.delta.type == "signature_delta"
-                ):
-                    self._put_metadata(
-                        "anthropic_thinking_signature", chunk.delta.signature
-                    )
-                elif chunk.type == "message_delta":
-                    if chunk.delta.stop_reason == "refusal":
-                        stop_details = getattr(
-                            chunk.delta, "stop_details", None
-                        )
-                        if isinstance(stop_details, dict):
-                            explanation = stop_details.get("explanation")
-                        else:
-                            explanation = getattr(
-                                stop_details, "explanation", None
-                            )
-                        raise CompletionError(
-                            explanation or "Anthropic refused the request"
-                        )
-        except anthropic.APIError as e:
-            raise CompletionError(str(e)) from e
+                elif delta.type == "input_json_delta":
+                    if not isinstance(block.get("input"), str):
+                        # A tool call's arguments are streamed as text
+                        block["input"] = ""
+                    block["input"] += delta.partial_json
+                elif delta.type == "citations_delta":
+                    block["citations"] = [
+                        *(block.get("citations") or ()),
+                        _model_to_dict(delta.citation),
+                    ]
+            elif event.type == "content_block_stop" and event.index in blocks:
+                self._end_block(blocks.pop(event.index))
+        if self._stop_reason:
+            # In case the server didn't say that these had ended
+            for block in blocks.values():
+                self._end_block(block)
+
+    def _update_container(self, source: Any) -> None:
+        if source.container:
+            self.message.metadata["anthropic_container"] = source.container.id
+
+    def _update_usage(self, source: Any, ended: bool) -> None:
+        ttl = self._cache_write_ttl
+        if ended and any(
+            t.endswith("_tool_result") for t in self._block_types
+        ):
+            # Anthropic caches the results of server-side tools for five
+            # minutes, however long the rest of the request is cached
+            ttl = "5m"
+        latest = self._provider._extract_usage(
+            source, ttl, self._usage[1] if ended else None
+        )
+        if ended:
+            # Claude might not repeat the counts that it started with
+            latest = [
+                old if new is None else new
+                for old, new in zip(self._usage, latest)
+            ]
+            used = self._provider._summarize_usage(self._model, latest)
+        else:
+            # What a reply costs isn't known until it ends
+            used = (None, None, None)
+        self._usage = latest
+        self.prompt_tokens, self.sampled_tokens, self.cost_in_cents = (
+            None if None in vals else sum(vals)
+            for vals in zip(self._spent, used)
+        )
+
+    def _end_block(self, block: dict[str, Any]) -> None:
+        "Add a content block that Claude has finished writing to the message."
+        metadata = self.message.metadata
+        if block["type"] == "thinking" and block.get("thinking"):
+            key = "anthropic_thinking_text"
+            metadata[key] = metadata.get(key, "") + block["thinking"]
+        elif block["type"] in ("tool_use", *_HOSTED_CALL_TYPES):
+            hosted = block["type"] in _HOSTED_CALL_TYPES
+            if isinstance(block.setdefault("input", {}), str):
+                call = ToolCall.from_json(
+                    block["id"], block["name"], block["input"], hosted
+                )
+                block["input"] = call.arguments
+            else:
+                call = ToolCall(
+                    block["id"], block["name"], block["input"], hosted
+                )
+            self._tool_calls.append(call)
+            if hosted:
+                self.message.tool_calls.append(call)
+                self._provider._pending_calls[call.id] = call
+        elif "tool_use_id" in block:
+            # The result of a tool that Anthropic ran. When Claude calls one
+            # alongside one of ours, its result comes at the start of
+            # Claude's next response.
+            content = block.get("content")
+            call = self._provider._pending_calls.pop(
+                block["tool_use_id"], None
+            )
+            if call:
+                call.result = json.dumps(_readable(content))
+                call.is_error = block.get("is_error", False) or (
+                    isinstance(content, dict)
+                    and content["type"].endswith("error")
+                )
+
+        if block["type"] != "text":
+            self._blocks.append(block)
+        if (
+            len(self._blocks) > 1
+            or block["type"] != "text"
+            or block.get("citations")
+        ):
+            # Claude needs these blocks back as it wrote them
+            metadata["anthropic_content_blocks"] = self._blocks
+
+    def close(self) -> None:
+        self._closed = True
+        if isinstance(self._reply, anthropic.Stream):
+            self._reply.close()
 
 
 @AnthropicProvider.register_attachment_formatter(Image)
