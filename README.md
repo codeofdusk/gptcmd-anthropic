@@ -12,7 +12,7 @@ provider = "anthropic"
 api_key = "sk-ant-xxxxx"  # Replace with your API key
 # Though not required, specifying a model in your configuration, similar to
 # openai and azure accounts, will use that model by default
-model = "claude-3-5-sonnet-latest"
+model = "claude-sonnet-5-5"
 # Optional: choose "auto" (default), "explicit", or "manual" prompt caching.
 prompt_caching_strategy = "auto"
 # Any additional options are passed directly to the Python Anthropic client's
@@ -25,7 +25,7 @@ If you've configured multiple accounts, the `account` command in Gptcmd can be u
 ```
 (gpt-4o) account claude
 Switched to account 'claude'
-(claude-3-5-sonnet-latest) account default
+(claude-sonnet-5-5) account default
 Switched to account 'default'
 (gpt-4o)
 ```
@@ -44,16 +44,16 @@ You may override this dynamic strategy on a per-message basis by setting the `an
 For instance:
 
 ```
-(claude-opus-4-20250514) user Cache me!
+(claude-opus-5-5) user Cache me!
 'Cache me!' added as user
-(claude-opus-4-20250514) meta anthropic_cache_breakpoint True
+(claude-opus-5-5) meta anthropic_cache_breakpoint True
 anthropic_cache_breakpoint set to True on 'Cache me!'
 ```
 
 You may also override any field in the `cache-control` object passed to Anthropic with the `cache_control` API parameter. For example, this changes cache breakpoints (implicit and explicit) to a one-hour TTL:
 
 ```
-(claude-opus-4-20250514) set cache_control {"ttl": "1h"}
+(claude-opus-5-5) set cache_control {"ttl": "1h"}
 cache_control set to {'ttl': '1h'}
 ```
 
@@ -67,9 +67,9 @@ The `prompt_caching_strategy` configuration option controls how breakpoints are 
 You may enable extended thinking with a command like `set thinking {"type": "enabled", "budget_tokens": 1024}`. When extended thinking mode is enabled, a summary of the thinking process can be found at the `anthropic_thinking_text` metadata field on the generated assistant message.
 
 ```
-(claude-opus-4-20250514) set thinking {"type": "enabled", "budget_tokens": 1024}
+(claude-haiku-4-5-20251001) set thinking {"type": "enabled", "budget_tokens": 1024}
 thinking set to {'type': 'enabled', 'budget_tokens': 1024}
-(claude-opus-4-20250514) say The quick brown fox jumps over the lazy dog.
+(claude-haiku-4-5-20251001) say The quick brown fox jumps over the lazy dog.
 ...
 That's the famous pangram! It's a sentence that contains every letter of the English alphabet at least once. It's commonly used for:
 
@@ -79,7 +79,7 @@ That's the famous pangram! It's a sentence that contains every letter of the Eng
 - Testing telecommunication equipment
 
 It uses exactly 35 letters total and has been popular since at least the late 1800s. Is there something specific you'd like to know about this sentence, or were you perhaps testing something?
-(claude-opus-4-20250514) meta anthropic_thinking_text
+(claude-haiku-4-5-20251001) meta anthropic_thinking_text
 'The user has sent me the famous pangram "The quick brown fox jumps over the lazy dog." This sentence contains all 26 letters of the English alphabet at least once. They haven\'t asked me to do anything specific with it, so I should acknowledge it and perhaps share something interesting about it.'
 ```
 

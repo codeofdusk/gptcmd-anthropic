@@ -190,6 +190,11 @@ class AnthropicProvider(LLMProvider):
         # Each available model mapped to the most tokens that it can generate
         self._models = {
             m.id: m.max_tokens for m in self._anthropic.models.list()
+        } | {
+            # The API doesn't list retired models, but Anthropic gives access
+            # to some of them on request:
+            # https://www.anthropic.com/research/deprecation-updates-opus-3
+            "claude-3-opus-20240229": 4096,
         }
         # Claude's calls of Anthropic's tools that have no result yet, by ID
         self._pending_calls: dict[str, ToolCall] = {}
@@ -291,10 +296,6 @@ class AnthropicProvider(LLMProvider):
                 Decimal("3") / Decimal("1000000"),
                 Decimal("15") / Decimal("1000000"),
             ),
-            "claude-sonnet-4-5-20250929": ModelCostInfo(
-                Decimal("3") / Decimal("1000000"),
-                Decimal("15") / Decimal("1000000"),
-            ),
             "claude-haiku-5-5": ModelCostInfo(
                 Decimal("0.1") / Decimal("1000000"),
                 Decimal("0.5") / Decimal("1000000"),
@@ -306,41 +307,9 @@ class AnthropicProvider(LLMProvider):
                 Decimal("1") / Decimal("1000000"),
                 Decimal("5") / Decimal("1000000"),
             ),
-            "claude-opus-4-1-20250805": ModelCostInfo(
-                Decimal("15") / Decimal("1000000"),
-                Decimal("75") / Decimal("1000000"),
-            ),
-            "claude-sonnet-4-20250514": ModelCostInfo(
-                Decimal("3") / Decimal("1000000"),
-                Decimal("15") / Decimal("1000000"),
-            ),
-            "claude-3-7-sonnet-20250219": ModelCostInfo(
-                Decimal("3") / Decimal("1000000"),
-                Decimal("15") / Decimal("1000000"),
-            ),
-            "claude-3-5-sonnet-20241022": ModelCostInfo(
-                Decimal("3") / Decimal("1000000"),
-                Decimal("15") / Decimal("1000000"),
-            ),
-            "claude-3-5-haiku-20241022": ModelCostInfo(
-                Decimal("1") / Decimal("1000000"),
-                Decimal("5") / Decimal("1000000"),
-            ),
-            "claude-opus-4-20250514": ModelCostInfo(
-                Decimal("15") / Decimal("1000000"),
-                Decimal("75") / Decimal("1000000"),
-            ),
             "claude-3-opus-20240229": ModelCostInfo(
                 Decimal("15") / Decimal("1000000"),
                 Decimal("75") / Decimal("1000000"),
-            ),
-            "claude-3-sonnet-20240229": ModelCostInfo(
-                Decimal("3") / Decimal("1000000"),
-                Decimal("15") / Decimal("1000000"),
-            ),
-            "claude-3-haiku-20240307": ModelCostInfo(
-                Decimal("0.25") / Decimal("1000000"),
-                Decimal("1.25") / Decimal("1000000"),
             ),
         }
 
@@ -382,40 +351,8 @@ class AnthropicProvider(LLMProvider):
         ) * Decimal("100")
 
     def _max_tokens_cap(self, model: str) -> int:
-        """Return the model-specific hard limit, else 4096."""
-        api_limit = self._models.get(model) if self._models else None
-        if api_limit:
-            return api_limit
-
-        # This fallback table will be removed in 3.0.0.
-        by_model = {
-            "claude-mythos-5-2": 128000,
-            "claude-mythos-5-1": 128000,
-            "claude-mythos-5": 128000,
-            "claude-fable-5-2": 128000,
-            "claude-fable-5-1": 128000,
-            "claude-fable-5": 128000,
-            "claude-opus-5-5": 128000,
-            "claude-opus-5": 128000,
-            "claude-opus-4-8": 128000,
-            "claude-opus-4-7": 128000,
-            "claude-opus-4-6": 128000,
-            "claude-opus-4-5-20251101": 64000,
-            "claude-opus-4-1-20250805": 32000,
-            "claude-opus-4-20250514": 32000,
-            "claude-sonnet-5-5": 128000,
-            "claude-sonnet-5": 128000,
-            "claude-sonnet-4-6": 64000,
-            "claude-sonnet-4-5-20250929": 64000,
-            "claude-sonnet-4-20250514": 64000,
-            "claude-3-7-sonnet-20250219": 64000,
-            "claude-3-5-sonnet-20241022": 8192,
-            "claude-3-5-sonnet-20240620": 8192,
-            "claude-haiku-5-5": 128000,
-            "claude-haiku-4-5-20251001": 64000,
-            "claude-3-5-haiku-20241022": 8192,
-        }
-        return by_model.get(model, 4096)
+        """Return the model-specific hard limit, else 64000."""
+        return self._models.get(model) or 64000
 
     @staticmethod
     def _collapse_content(
@@ -1297,14 +1234,7 @@ class AnthropicProvider(LLMProvider):
 
     @property
     def valid_models(self):
-        return self._models.keys() | {
-            # Some model aliases aren't included in the API-provided list.
-            # Include these manually.
-            "claude-3-7-sonnet-latest",
-            "claude-3-5-sonnet-latest",
-            "claude-3-5-haiku-latest",
-            "claude-3-opus-latest",
-        }
+        return set(self._models)
 
     def validate_api_params(self, params):
         special_opts = frozenset(
