@@ -99,7 +99,11 @@ class AnthropicProvider(LLMProvider):
             raise ConfigError(
                 f"prompt_caching_strategy must be one of: {valid}"
             ) from e
-        self._models = {m.id for m in self._anthropic.models.list()}
+        # Each available model mapped to the most tokens that it can generate
+        self._models = {
+            m.id: getattr(m, "max_tokens", None)
+            for m in self._anthropic.models.list()
+        }
         super().__init__(*args, **kwargs)
         self._stream = True
 
@@ -288,9 +292,13 @@ class AnthropicProvider(LLMProvider):
             + Decimal(sampled_tokens) * sampled_scale
         ) * Decimal("100")
 
-    @staticmethod
-    def _max_tokens_cap(model: str) -> int:
+    def _max_tokens_cap(self, model: str) -> int:
         """Return the model-specific hard limit, else 4096."""
+        api_limit = self._models.get(model) if self._models else None
+        if api_limit:
+            return api_limit
+
+        # This fallback table will be removed in 3.0.0.
         by_model = {
             "claude-mythos-5-2": 128000,
             "claude-mythos-5-1": 128000,
@@ -993,7 +1001,7 @@ class AnthropicProvider(LLMProvider):
 
     @property
     def valid_models(self):
-        return self._models | {
+        return self._models.keys() | {
             # Some model aliases aren't included in the API-provided list.
             # Include these manually.
             "claude-3-7-sonnet-latest",
@@ -1027,7 +1035,7 @@ class AnthropicProvider(LLMProvider):
                         "cache_control must be a dict"
                     )
             elif opt == "max_tokens":
-                hi = self.__class__._max_tokens_cap(self.model)
+                hi = self._max_tokens_cap(self.model)
                 params[opt] = self.__class__._clamp(params[opt], 0, hi)
             elif opt == "extra_body":
                 extra_body = params[opt]
