@@ -10,20 +10,11 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import inspect
 import sys
 
+from collections.abc import Sequence
 from copy import deepcopy
 from decimal import Decimal
 from enum import auto
-from typing import (
-    Any,
-    Dict,
-    List,
-    NamedTuple,
-    Optional,
-    Sequence,
-    Set,
-    Tuple,
-    Union,
-)
+from typing import Any, NamedTuple, Optional, Union
 
 import anthropic
 
@@ -65,13 +56,13 @@ class _CacheTarget(NamedTuple):
 
 
 class _CacheSelection(NamedTuple):
-    to_cache: Set[int]
+    to_cache: set[int]
     request_cache_active: bool
 
 
 class AnthropicProvider(LLMProvider):
     SUPPORTED_FEATURES = LLMProviderFeature.RESPONSE_STREAMING
-    _DEFAULT_CACHE_CONTROL: Dict[str, Any] = {"type": "ephemeral"}
+    _DEFAULT_CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral"}
     _MAX_CACHE_BREAKPOINTS = 4
     _MAX_CACHE_LOOKBACK_BLOCKS = 20
     # Weight is num_blocks * 1000 + total text chars; 8000 is roughly a
@@ -101,14 +92,13 @@ class AnthropicProvider(LLMProvider):
             ) from e
         # Each available model mapped to the most tokens that it can generate
         self._models = {
-            m.id: getattr(m, "max_tokens", None)
-            for m in self._anthropic.models.list()
+            m.id: m.max_tokens for m in self._anthropic.models.list()
         }
         super().__init__(*args, **kwargs)
         self._stream = True
 
     @classmethod
-    def from_config(cls, conf: Dict):
+    def from_config(cls, conf: dict):
         special_opts = (
             "model",
             "prompt_caching_strategy",
@@ -131,11 +121,11 @@ class AnthropicProvider(LLMProvider):
     def _estimate_cost_in_cents(
         model: str,
         prompt_tokens: int,
-        cache_write_tokens: Dict[str, int],
+        cache_write_tokens: dict[str, int],
         cache_read_tokens: int,
         sampled_tokens: int,
     ) -> Optional[Decimal]:
-        COST_PER_PROMPT_SAMPLED: Dict[str, ModelCostInfo] = {
+        COST_PER_PROMPT_SAMPLED: dict[str, ModelCostInfo] = {
             "claude-mythos-5-2": ModelCostInfo(
                 Decimal("8") / Decimal("1000000"),
                 Decimal("40") / Decimal("1000000"),
@@ -255,7 +245,7 @@ class AnthropicProvider(LLMProvider):
             ),
         }
 
-        CACHE_WRITE_MULTIPLIERS: Dict[str, Decimal] = {
+        CACHE_WRITE_MULTIPLIERS: dict[str, Decimal] = {
             "5m": Decimal("1.25"),
             "1h": Decimal("2"),
         }
@@ -331,7 +321,7 @@ class AnthropicProvider(LLMProvider):
     @staticmethod
     def _collapse_content(
         content1: Any, content2: Any
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         if isinstance(content1, str):
             content1 = [{"type": "text", "text": content1}]
         if isinstance(content2, str):
@@ -341,7 +331,7 @@ class AnthropicProvider(LLMProvider):
         return deepcopy(content1) + deepcopy(content2)
 
     @staticmethod
-    def _message_weight(content: Sequence[Dict[str, Any]]) -> int:
+    def _message_weight(content: Sequence[dict[str, Any]]) -> int:
         total_text_length = sum(
             len(block.get("text", ""))
             for block in content
@@ -353,7 +343,7 @@ class AnthropicProvider(LLMProvider):
         self,
         system_text: str,
         force_cache_system: Optional[bool],
-        always_cache: Set[int],
+        always_cache: set[int],
     ) -> bool:
         if not system_text:
             return False
@@ -372,7 +362,7 @@ class AnthropicProvider(LLMProvider):
         candidates: Sequence[_CacheTarget],
         slots: int,
         reserved_positions: Sequence[int],
-    ) -> List[_CacheTarget]:
+    ) -> list[_CacheTarget]:
         """Choose up to ``slots`` evenly spaced targets. Pure."""
         if slots <= 0 or not candidates:
             return []
@@ -384,8 +374,8 @@ class AnthropicProvider(LLMProvider):
         # Half the API's 20-block cache lookback keeps explicit markers
         # spaced enough that each lookup has room to find earlier entries.
         min_gap = cls._MAX_CACHE_LOOKBACK_BLOCKS // 2
-        selected: List[_CacheTarget] = []
-        selected_indices: Set[int] = set()
+        selected: list[_CacheTarget] = []
+        selected_indices: set[int] = set()
         for step in range(1, usable_slots + 1):
             target_block = start_block + (
                 (end_block - start_block) * step / (usable_slots + 1)
@@ -415,10 +405,10 @@ class AnthropicProvider(LLMProvider):
 
     def _select_default_cache_targets(
         self,
-        anthropic_messages: Sequence[Dict[str, Any]],
+        anthropic_messages: Sequence[dict[str, Any]],
         system_text: str,
-        always_cache: Set[int],
-        never_cache: Set[int],
+        always_cache: set[int],
+        never_cache: set[int],
         should_cache_system: bool,
         *,
         force_request_cache: bool = False,
@@ -436,7 +426,7 @@ class AnthropicProvider(LLMProvider):
         prefer candidates whose block_end falls before the final 20-block
         cache lookback window.
         """
-        targets: List[_CacheTarget] = []
+        targets: list[_CacheTarget] = []
         next_block_start = prefix_block_count + (2 if system_text else 1)
         for i, msg in enumerate(anthropic_messages):
             block_count = len(msg["content"])
@@ -478,7 +468,7 @@ class AnthropicProvider(LLMProvider):
             0,
         )
 
-        reserved_positions: List[int] = []
+        reserved_positions: list[int] = []
         if should_cache_system:
             reserved_positions.append(prefix_block_count + 1)
 
@@ -489,7 +479,7 @@ class AnthropicProvider(LLMProvider):
             if i in target_lookup
         )
 
-        auto_to_cache: Set[int] = set()
+        auto_to_cache: set[int] = set()
         eligible = [
             target
             for target in targets
@@ -620,9 +610,9 @@ class AnthropicProvider(LLMProvider):
 
     @staticmethod
     def _apply_message_cache_control(
-        anthropic_messages: Sequence[Dict[str, Any]],
-        to_cache: Set[int],
-        cache_control: Dict[str, Any],
+        anthropic_messages: Sequence[dict[str, Any]],
+        to_cache: set[int],
+        cache_control: dict[str, Any],
     ) -> None:
         for idx in to_cache:
             msg = anthropic_messages[idx]
@@ -642,8 +632,8 @@ class AnthropicProvider(LLMProvider):
         cls,
         system_text: str,
         should_cache_system: bool,
-        cache_control: Optional[Dict[str, Any]] = None,
-    ) -> Optional[List[Dict[str, Any]]]:
+        cache_control: Optional[dict[str, Any]] = None,
+    ) -> Optional[list[dict[str, Any]]]:
         if not system_text:
             return None
         system_block = {"type": "text", "text": system_text}
@@ -657,32 +647,26 @@ class AnthropicProvider(LLMProvider):
     def _cache_write_tokens_by_ttl(
         usage: Any,
         fallback_ttl: str = "5m",
-    ) -> Dict[str, int]:
+    ) -> dict[str, int]:
         cache_creation = getattr(usage, "cache_creation", None)
         if cache_creation is not None:
-            if isinstance(cache_creation, dict):
-                fields = cache_creation
-            elif hasattr(cache_creation, "model_dump"):
-                fields = cache_creation.model_dump()
-            elif hasattr(cache_creation, "dict"):
-                fields = cache_creation.dict()
-            else:
-                try:
-                    fields = vars(cache_creation)
-                except TypeError:
-                    fields = {}
-            res: Dict[str, int] = {}
+            fields = (
+                cache_creation
+                if isinstance(cache_creation, dict)
+                else cache_creation.model_dump()
+            )
+            res: dict[str, int] = {}
             prefix = "ephemeral_"
             suffix = "_input_tokens"
             for name, tokens in fields.items():
                 if not name.startswith(prefix) or not name.endswith(suffix):
                     continue
-                ttl = name[len(prefix) : -len(suffix)]
+                ttl = name.removeprefix(prefix).removesuffix(suffix)
                 res[ttl] = res.get(ttl, 0) + (tokens or 0)
             if res:
                 return res
 
-        cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        cache_write = usage.cache_creation_input_tokens or 0
         if cache_write:
             return {fallback_ttl: cache_write}
         return {}
@@ -692,18 +676,18 @@ class AnthropicProvider(LLMProvider):
         cls,
         resp: Any,
         fallback_cache_write_ttl: str = "5m",
-    ) -> Tuple[Optional[int], Dict[str, int], int, Optional[int]]:
-        usage = getattr(resp, "usage", None)
+    ) -> tuple[Optional[int], dict[str, int], int, Optional[int]]:
+        usage = resp.usage
         if usage is None:
             return (None, {}, 0, None)
         return (
-            getattr(usage, "input_tokens", None),
+            usage.input_tokens,
             cls._cache_write_tokens_by_ttl(
                 usage,
                 fallback_cache_write_ttl,
             ),
-            getattr(usage, "cache_read_input_tokens", 0) or 0,
-            getattr(usage, "output_tokens", None),
+            usage.cache_read_input_tokens or 0,
+            usage.output_tokens,
         )
 
     @staticmethod
@@ -713,8 +697,8 @@ class AnthropicProvider(LLMProvider):
     @classmethod
     def _append_message(
         cls,
-        messages: List[Dict[str, Any]],
-        rendered_message: Dict[str, Any],
+        messages: list[dict[str, Any]],
+        rendered_message: dict[str, Any],
     ) -> int:
         if messages and messages[-1]["role"] == rendered_message["role"]:
             messages[-1]["content"] = cls._collapse_content(
@@ -756,7 +740,7 @@ class AnthropicProvider(LLMProvider):
         cls,
         response: LLMResponse,
         model: str,
-        usage: Tuple[Optional[int], Dict[str, int], int, Optional[int]],
+        usage: tuple[Optional[int], dict[str, int], int, Optional[int]],
     ) -> None:
         input_tokens, cache_write, cache_read, output_tokens = usage
         response.sampled_tokens = output_tokens
@@ -780,8 +764,8 @@ class AnthropicProvider(LLMProvider):
 
     def _message_content_to_anthropic(
         self, msg: Message
-    ) -> List[Dict[str, Any]]:
-        content: List[Dict[str, Any]] = []
+    ) -> list[dict[str, Any]]:
+        content: list[dict[str, Any]] = []
         if (
             "anthropic_thinking_text" in msg.metadata
             and "anthropic_thinking_signature" in msg.metadata
@@ -801,7 +785,7 @@ class AnthropicProvider(LLMProvider):
         )
         return content
 
-    def _message_to_anthropic(self, msg: Message) -> Dict[str, Any]:
+    def _message_to_anthropic(self, msg: Message) -> dict[str, Any]:
         return {
             "role": msg.role,
             "content": self._message_content_to_anthropic(msg),
@@ -809,18 +793,18 @@ class AnthropicProvider(LLMProvider):
 
     def _collect_request_messages(
         self, messages: Sequence[Message]
-    ) -> Tuple[
-        List[Dict[str, Any]],
+    ) -> tuple[
+        list[dict[str, Any]],
         str,
         Optional[bool],
-        Set[int],
-        Set[int],
+        set[int],
+        set[int],
     ]:
-        anthropic_messages: List[Dict[str, Any]] = []
+        anthropic_messages: list[dict[str, Any]] = []
         system_text = ""
         force_cache_system = None
-        always_cache: Set[int] = set()
-        never_cache: Set[int] = set()
+        always_cache: set[int] = set()
+        never_cache: set[int] = set()
 
         for msg in messages:
             if msg.role == MessageRole.SYSTEM:
@@ -951,14 +935,9 @@ class AnthropicProvider(LLMProvider):
             kwargs["system"] = system
 
         if request_cache_active:
-            extra_body = kwargs.get("extra_body")
-            if extra_body is None:
-                extra_body = {}
-            else:
-                extra_body = extra_body.copy()
-
-            extra_body["cache_control"] = effective_cache_control.copy()
-            kwargs["extra_body"] = extra_body
+            kwargs["extra_body"] = (kwargs.get("extra_body") or {}) | {
+                "cache_control": effective_cache_control.copy()
+            }
 
         fallback_cache_write_ttl = effective_cache_control.get("ttl", "5m")
         if not isinstance(fallback_cache_write_ttl, str):
@@ -1012,7 +991,6 @@ class AnthropicProvider(LLMProvider):
 
     def validate_api_params(self, params):
         special_opts = frozenset(("model", "messages", "stream", "system"))
-        supported_extra_opts = frozenset(("cache_control", "extra_body"))
         valid_opts = (
             frozenset(
                 inspect.signature(
@@ -1020,7 +998,6 @@ class AnthropicProvider(LLMProvider):
                 ).parameters.keys()
             )
             - special_opts
-            | supported_extra_opts
         )
         clamped = {"temperature": (0, 1)}
 
@@ -1067,7 +1044,7 @@ class StreamedClaudeResponse(LLMResponse):
         self._fallback_cache_write_ttl = fallback_cache_write_ttl
         self._model: str = ""
         self._prompt = 0
-        self._cache_write: Dict[str, int] = {}
+        self._cache_write: dict[str, int] = {}
         self._cache_read = 0
         self._sampled = 0
 
