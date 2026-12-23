@@ -801,6 +801,8 @@ class AnthropicProvider(LLMProvider):
         stop_reason: Optional[str], block_types: list[str]
     ) -> Optional[str]:
         "Describe why a response can't be used as Claude left it, if so."
+        if stop_reason == "schema_enforcement_failed":
+            return "Response didn't match the requested schema"
         if stop_reason == "pause_turn":
             return (
                 "Claude paused this response too many times. To let it"
