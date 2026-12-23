@@ -258,6 +258,11 @@ class AnthropicProvider(LLMProvider):
                 Decimal("10") / Decimal("1000000"),
                 Decimal("50") / Decimal("1000000"),
             ),
+            "claude-opus-5-6": ModelCostInfo(
+                Decimal("4") / Decimal("1000000"),
+                Decimal("20") / Decimal("1000000"),
+                cache_discount_factor=Decimal("0.05"),
+            ),
             "claude-opus-5-5": ModelCostInfo(
                 Decimal("4") / Decimal("1000000"),
                 Decimal("20") / Decimal("1000000"),
@@ -1230,7 +1235,7 @@ class AnthropicProvider(LLMProvider):
         return (reply, fallback_cache_write_ttl)
 
     def get_best_model(self):
-        return "claude-opus-5-5"
+        return "claude-opus-5-6"
 
     @property
     def valid_models(self):
