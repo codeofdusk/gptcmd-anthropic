@@ -1068,7 +1068,10 @@ class AnthropicProvider(LLMProvider):
             )
             - special_opts
         )
-        clamped = {"temperature": (0, 1)}
+        clamped = {
+            "max_tokens": (0, self._max_tokens_cap(self.model)),
+            "temperature": (0, 1),
+        }
 
         for opt in params:
             if opt not in valid_opts:
@@ -1080,9 +1083,6 @@ class AnthropicProvider(LLMProvider):
                     raise InvalidAPIParameterError(
                         "cache_control must be a dict"
                     )
-            elif opt == "max_tokens":
-                hi = self._max_tokens_cap(self.model)
-                params[opt] = self.__class__._clamp(params[opt], 0, hi)
             elif opt == "extra_body":
                 extra_body = params[opt]
                 if extra_body is None:
@@ -1097,6 +1097,10 @@ class AnthropicProvider(LLMProvider):
                         "extra_body cache_control must be a dict"
                     )
             elif opt in clamped:
+                if isinstance(params[opt], bool) or not isinstance(
+                    params[opt], (int, float)
+                ):
+                    raise InvalidAPIParameterError(f"{opt} must be a number")
                 params[opt] = self.__class__._clamp(params[opt], *clamped[opt])
         return params
 
