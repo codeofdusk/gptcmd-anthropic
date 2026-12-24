@@ -33,7 +33,7 @@ Switched to account 'default'
 Consult Gptcmd's readme for additional usage instructions.
 
 ## Prompt caching
-To save costs, Gptcmd-anthropic uses Anthropic's automatic cache breakpoint for the moving final turn of a conversation and uses any remaining explicit cache breakpoints on the system message (if present) and wherever they would save the most if you edited an earlier message, such as right after a message that's much larger than the others.
+To save costs, Gptcmd-anthropic uses Anthropic's automatic cache breakpoint for the moving final turn of a conversation and uses any remaining explicit cache breakpoints on the system message (if present), the end of the previous request (if Claude's reply to it was long), and wherever they would save the most if you edited an earlier message, such as right after a message that's much larger than the others. Anthropic cache lookups examine up to 20 earlier cacheable blocks per breakpoint, so a reply with many blocks, such as one with several web searches, would otherwise put what was cached before it out of reach.
 
 You may override this dynamic strategy on a per-message basis by setting the `anthropic_cache_breakpoint` metadata field:
 

@@ -396,9 +396,10 @@ class AnthropicProvider(LLMProvider):
         """
         Choose the messages to put cache breakpoints on, and whether to use
         the automatic one at the end of the request. The system message and
-        the user's own breakpoints go first. Any that are left go where
-        they would save the most if a later message were edited, such as
-        right after a very large message.
+        the user's own breakpoints go first, then the end of the previous
+        request, if Claude's reply to it has left it too far back to be found
+        otherwise. Any that are left go where they would save the most if a
+        later message were edited, such as right after a very large message.
         """
         strategy = self._prompt_caching_strategy
         flagged = always_cache | never_cache
@@ -429,6 +430,21 @@ class AnthropicProvider(LLMProvider):
             # would have
             users = [i for i in candidates if roles[i] == MessageRole.USER]
             chosen.update(users[-1:])
+        replies = [
+            i for i, role in enumerate(roles) if role == MessageRole.ASSISTANT
+        ]
+        previous = replies[-1] - 1 if replies else -1
+        added = sum(
+            len(msg["content"]) for msg in anthropic_messages[previous + 1 :]
+        )
+        if (
+            previous in candidates
+            and len(chosen) < free
+            and added >= self._MAX_CACHE_LOOKBACK_BLOCKS
+        ):
+            # The previous request is cached up to here, but Claude's reply
+            # was too long for a breakpoint at the tail to find that
+            chosen.add(previous)
         # The number of characters up to the end of each message
         sizes = list(
             itertools.accumulate(
