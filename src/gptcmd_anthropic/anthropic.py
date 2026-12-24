@@ -288,6 +288,11 @@ class AnthropicProvider(LLMProvider):
                 Decimal("5") / Decimal("1000000"),
                 Decimal("25") / Decimal("1000000"),
             ),
+            "claude-sonnet-5-6": ModelCostInfo(
+                Decimal("2") / Decimal("1000000"),
+                Decimal("10") / Decimal("1000000"),
+                cache_discount_factor=Decimal("0.05"),
+            ),
             "claude-sonnet-5-5": ModelCostInfo(
                 Decimal("2") / Decimal("1000000"),
                 Decimal("10") / Decimal("1000000"),
