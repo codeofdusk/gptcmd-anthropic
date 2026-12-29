@@ -64,35 +64,28 @@ The `prompt_caching_strategy` configuration option controls how breakpoints are 
 * `manual` disables automatic breakpoint selection entirely. Only messages with an `anthropic_cache_breakpoint` metadata field set to `True` are set as cache breakpoints.
 
 ## Extended thinking
-You may enable extended thinking with a command like `set thinking {"type": "enabled", "budget_tokens": 1024}`. When extended thinking mode is enabled, a summary of the thinking process can be found at the `anthropic_thinking_text` metadata field on the generated assistant message.
+Claude 5 and later models decide for themselves when to think before answering, so you don't need to turn thinking on. To control how much work Claude puts into its answers, including how much it thinks, set the effort level to "low", "medium", "high", "xhigh", or "max" ([some models don't support every level](https://platform.claude.com/docs/en/build-with-claude/effort)):
 
 ```
-(claude-haiku-4-5-20251001) set thinking {"type": "enabled", "budget_tokens": 1024}
-thinking set to {'type': 'enabled', 'budget_tokens': 1024}
-(claude-haiku-4-5-20251001) say The quick brown fox jumps over the lazy dog.
-...
-That's the famous pangram! It's a sentence that contains every letter of the English alphabet at least once. It's commonly used for:
-
-- Testing typewriters and keyboards
-- Displaying font samples
-- Practicing typing
-- Testing telecommunication equipment
-
-It uses exactly 35 letters total and has been popular since at least the late 1800s. Is there something specific you'd like to know about this sentence, or were you perhaps testing something?
-(claude-haiku-4-5-20251001) meta anthropic_thinking_text
-'The user has sent me the famous pangram "The quick brown fox jumps over the lazy dog." This sentence contains all 26 letters of the English alphabet at least once. They haven\'t asked me to do anything specific with it, so I should acknowledge it and perhaps share something interesting about it.'
-```
-
-Newer models support an "adaptive" thinking mode with graduated levels rather than a strict thinking budget:
-
-```
-(claude-opus-4-6) set thinking {"type": "adaptive"}
-thinking set to {'type': 'adaptive'}
-(claude-opus-4-6) set output_config {"effort": "max"}
+(claude-opus-5-6) set output_config {"effort": "max"}
 output_config set to {'effort': 'max'}
 ```
 
-If you use this feature frequently, you might find a macro like this to be helpful (add it to the `[macros]` section of your Gptcmd configuration, adding the section if it doesn't exist). Replace `claude` below with the name of your Gptcmd-anthropic account:
+Older models only think if you ask them to:
+
+* With Claude 4.6, 4.7, and 4.8, use `set thinking {"type": "adaptive"}`.
+* With Claude 4.5 and earlier, set a token budget for thinking, for example `set thinking {"type": "enabled", "budget_tokens": 1024}`.
+
+Optionally, you may ask for a summary of Claude's thinking, at no extra cost:
+
+```
+(claude-opus-5-6) set thinking {"type": "adaptive", "display": "summarized"}
+thinking set to {'type': 'adaptive', 'display': 'summarized'}
+```
+
+When Claude thinks, the summary can then be found at the `anthropic_thinking_text` metadata field on the generated assistant message. For instance, `meta anthropic_thinking_text` shows the summary for the last message. Claude 4.6 and earlier models include a summary by default.
+
+If you change the effort level frequently, you might find a macro like this to be helpful with Claude 4.6 and later (add it to the `[macros]` section of your Gptcmd configuration, adding the section if it doesn't exist). Replace `claude` below with the name of your Gptcmd-anthropic account:
 
 ``` toml
 [macros]
@@ -103,7 +96,7 @@ set output_config {{"effort": "{1?max}"}}
 """
 ```
 
-Then, the `ct` command will enable thinking with the "max" reasoning level (by default, or specify the level to use as an argument to the macro).
+Then, the `ct` command will switch to Claude with the "max" effort level (by default, or specify the level to use as an argument to the macro). To get summaries of Claude's thinking as well, change the macro's `set thinking` line to `set thinking {{"type": "adaptive", "display": "summarized"}}`.
 
 ## Tools
 
