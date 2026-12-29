@@ -56,12 +56,6 @@ class ModelCostInfo(NamedTuple):
     long_sampled_factor: Decimal = Decimal("1")
 
 
-class _CacheTarget(NamedTuple):
-    index: int
-    block_end: int
-    weight: int
-
-
 class _CacheSelection(NamedTuple):
     to_cache: set[int]
     request_cache_active: bool
@@ -148,9 +142,6 @@ class AnthropicProvider(LLMProvider):
     _DEFAULT_CACHE_CONTROL: dict[str, Any] = {"type": "ephemeral"}
     _MAX_CACHE_BREAKPOINTS = 4
     _MAX_CACHE_LOOKBACK_BLOCKS = 20
-    # Weight is num_blocks * 1000 + total text chars; 8000 is roughly a
-    # single-block message with 7000 text characters.
-    _MIN_LARGE_CACHE_MESSAGE_WEIGHT = 8000
     # The maximum number of times to continue a turn that Claude pauses
     _MAX_PAUSES = 8
     PROVIDER_TOOLS = (
@@ -376,15 +367,6 @@ class AnthropicProvider(LLMProvider):
             raise CompletionError("Unexpected Anthropic content types")
         return deepcopy(content1) + deepcopy(content2)
 
-    @staticmethod
-    def _message_weight(content: Sequence[dict[str, Any]]) -> int:
-        total_text_length = sum(
-            len(block.get("text", ""))
-            for block in content
-            if block.get("type") == "text"
-        )
-        return len(content) * 1000 + total_text_length
-
     def _should_cache_system(
         self,
         system_text: str,
@@ -402,255 +384,72 @@ class AnthropicProvider(LLMProvider):
             and len(always_cache) < self._MAX_CACHE_BREAKPOINTS
         )
 
-    @classmethod
-    def _select_spaced_targets(
-        cls,
-        candidates: Sequence[_CacheTarget],
-        slots: int,
-        reserved_positions: Sequence[int],
-    ) -> list[_CacheTarget]:
-        """Choose up to ``slots`` evenly spaced targets. Pure."""
-        if slots <= 0 or not candidates:
-            return []
-        reserved = list(reserved_positions)
-        ordered = sorted(candidates, key=lambda t: t.block_end)
-        usable_slots = min(slots, len(ordered))
-        start_block = ordered[0].block_end
-        end_block = ordered[-1].block_end
-        # Half the API's 20-block cache lookback keeps explicit markers
-        # spaced enough that each lookup has room to find earlier entries.
-        min_gap = cls._MAX_CACHE_LOOKBACK_BLOCKS // 2
-        selected: list[_CacheTarget] = []
-        selected_indices: set[int] = set()
-        for step in range(1, usable_slots + 1):
-            target_block = start_block + (
-                (end_block - start_block) * step / (usable_slots + 1)
-            )
-            available = [t for t in ordered if t.index not in selected_indices]
-            if not available:
-                break
-            chosen = min(
-                available,
-                key=lambda t: (
-                    int(
-                        min(
-                            (abs(t.block_end - pos) for pos in reserved),
-                            default=min_gap,
-                        )
-                        < min_gap
-                    ),
-                    abs(t.block_end - target_block),
-                    -t.weight,
-                    t.block_end,
-                ),
-            )
-            selected.append(chosen)
-            selected_indices.add(chosen.index)
-            reserved.append(chosen.block_end)
-        return selected
-
     def _select_default_cache_targets(
         self,
         anthropic_messages: Sequence[dict[str, Any]],
-        system_text: str,
         always_cache: set[int],
         never_cache: set[int],
         should_cache_system: bool,
         *,
         force_request_cache: bool = False,
-        prefix_block_count: int = 0,
     ) -> _CacheSelection:
-        """Select automatic explicit and request-level cache breakpoints.
-
-        Block numbering is 1-indexed across tools, then system, then
-        messages. The automatic request-level breakpoint consumes one of the
-        four cache slots when active. Explicit slots go first to forced
-        metadata breakpoints and the system block, then to one large message,
-        then to evenly spaced stable-region messages kept at least ten blocks
-        from existing breakpoints where possible. When request-level caching
-        is active or the last message is cached by the metadata field,
-        prefer candidates whose block_end falls before the final 20-block
-        cache lookback window.
         """
-        targets: list[_CacheTarget] = []
-        next_block_start = prefix_block_count + (2 if system_text else 1)
-        for i, msg in enumerate(anthropic_messages):
-            block_count = len(msg["content"])
-            if block_count <= 0:
-                continue
-            block_end = next_block_start + block_count - 1
-            targets.append(
-                _CacheTarget(
-                    index=i,
-                    block_end=block_end,
-                    weight=self._message_weight(msg["content"]),
-                )
-            )
-            next_block_start = block_end + 1
-
-        total_blocks = next_block_start - 1
-        mandatory_breakpoints = len(always_cache) + int(should_cache_system)
-        tail_always_cache = bool(targets) and targets[-1].index in always_cache
-        tail_never_cache = (
-            bool(targets)
-            and targets[-1].index in never_cache
-            and targets[-1].index not in always_cache
-        )
-        auto_cache_enabled = (
-            self._prompt_caching_strategy == PromptCachingStrategy.AUTO
-        )
+        Choose the messages to put cache breakpoints on, and whether to use
+        the automatic one at the end of the request. The system message and
+        the user's own breakpoints go first. Any that are left go where
+        they would save the most if a later message were edited, such as
+        right after a very large message.
+        """
+        strategy = self._prompt_caching_strategy
+        flagged = always_cache | never_cache
+        last = len(anthropic_messages) - 1
+        used = len(always_cache) + int(should_cache_system)
         request_cache_active = force_request_cache or (
-            auto_cache_enabled
-            and total_blocks > 0
-            and mandatory_breakpoints < self._MAX_CACHE_BREAKPOINTS
-            and not tail_always_cache
-            and not tail_never_cache
+            strategy == PromptCachingStrategy.AUTO
+            and used < self._MAX_CACHE_BREAKPOINTS
+            and last not in flagged
         )
-        explicit_budget = self._MAX_CACHE_BREAKPOINTS - int(
-            request_cache_active
-        )
-        free_explicit_slots = max(
-            explicit_budget - mandatory_breakpoints,
-            0,
-        )
-
-        reserved_positions: list[int] = []
-        if should_cache_system:
-            reserved_positions.append(prefix_block_count + 1)
-
-        target_lookup = {target.index: target for target in targets}
-        reserved_positions.extend(
-            target_lookup[i].block_end
-            for i in sorted(always_cache)
-            if i in target_lookup
-        )
-
-        auto_to_cache: set[int] = set()
-        eligible = [
-            target
-            for target in targets
-            if target.index not in always_cache
-            and target.index not in never_cache
+        free = self._MAX_CACHE_BREAKPOINTS - used - int(request_cache_active)
+        candidates = [
+            i
+            for i in range(len(anthropic_messages))
+            if i not in flagged and not (request_cache_active and i == last)
         ]
-        eligible_indices = {target.index for target in eligible}
-        tail_target = targets[-1] if targets else None
-        explicit_tail_target = next(
-            (
-                target
-                for target in reversed(targets)
-                if target.index in eligible_indices
-                and anthropic_messages[target.index]["role"]
-                == MessageRole.USER
-            ),
-            None,
-        )
-        should_cache_tail_explicitly = (
-            self._prompt_caching_strategy == PromptCachingStrategy.EXPLICIT
-            and free_explicit_slots > 0
-            and explicit_tail_target is not None
-            and (
-                not request_cache_active or explicit_tail_target != tail_target
-            )
-        )
-        if should_cache_tail_explicitly:
-            auto_to_cache.add(explicit_tail_target.index)
-            reserved_positions.append(explicit_tail_target.block_end)
-            free_explicit_slots -= 1
-        explicit_candidates = [
-            target
-            for target in eligible
-            if (
-                target != tail_target
-                or (
-                    not should_cache_tail_explicitly
-                    and not request_cache_active
-                )
-            )
-        ]
-
-        auto_explicit_cache_enabled = (
-            self._prompt_caching_strategy != PromptCachingStrategy.MANUAL
-        )
         if (
-            auto_explicit_cache_enabled
-            and free_explicit_slots > 0
-            and explicit_candidates
+            strategy == PromptCachingStrategy.MANUAL
+            or free <= 0
+            or not candidates
         ):
-            remaining_slots = free_explicit_slots
-            large_message_candidates = [
-                target
-                for target in explicit_candidates
-                if (
-                    target.index not in auto_to_cache
-                    and target.weight >= self._MIN_LARGE_CACHE_MESSAGE_WEIGHT
-                )
-            ]
+            return _CacheSelection(always_cache, request_cache_active)
 
-            if large_message_candidates:
-                large_message = min(
-                    large_message_candidates,
-                    key=lambda target: (
-                        -target.weight,
-                        target.block_end,
-                    ),
-                )
-                auto_to_cache.add(large_message.index)
-                reserved_positions.append(large_message.block_end)
-                remaining_slots -= 1
+        roles = [msg["role"] for msg in anthropic_messages]
+        chosen: set[int] = set()
+        if not request_cache_active:
+            # Cache this request for the next one, as the automatic breakpoint
+            # would have
+            users = [i for i in candidates if roles[i] == MessageRole.USER]
+            chosen.update(users[-1:])
+        # The number of characters up to the end of each message
+        sizes = list(
+            itertools.accumulate(
+                len(str(msg["content"])) for msg in anthropic_messages
+            )
+        )
 
-            if remaining_slots > 0:
-                preferred_candidates = [
-                    target
-                    for target in explicit_candidates
-                    if target.index not in auto_to_cache
-                ]
-                if request_cache_active or tail_always_cache:
-                    tail_start = max(
-                        1,
-                        total_blocks - self._MAX_CACHE_LOOKBACK_BLOCKS + 1,
-                    )
-                    preferred_candidates = [
-                        target
-                        for target in preferred_candidates
-                        if target.block_end < tail_start
-                    ]
-                    if not preferred_candidates:
-                        preferred_candidates = [
-                            target
-                            for target in explicit_candidates
-                            if target.index not in auto_to_cache
-                        ]
+        def saving(i: int) -> int:
+            # If any message between this breakpoint and the next one were
+            # edited, what's before this one wouldn't be cached again
+            marked = always_cache | chosen
+            start = max((sizes[j] for j in marked if j < i), default=0)
+            end = min((j for j in marked if j > i), default=last)
+            return (sizes[i] - start) * (end - i)
 
-                selected = self._select_spaced_targets(
-                    preferred_candidates,
-                    remaining_slots,
-                    reserved_positions,
-                )
-                auto_to_cache.update(target.index for target in selected)
-                reserved_positions.extend(
-                    target.block_end for target in selected
-                )
-                remaining_slots -= len(selected)
-
-            remaining_candidates = [
-                target
-                for target in explicit_candidates
-                if target.index not in auto_to_cache
-            ]
-            if remaining_slots > 0 and remaining_candidates:
-                selected = self._select_spaced_targets(
-                    remaining_candidates,
-                    remaining_slots,
-                    reserved_positions,
-                )
-                auto_to_cache.update(target.index for target in selected)
-                reserved_positions.extend(
-                    target.block_end for target in selected
-                )
-                remaining_slots -= len(selected)
-
+        for _ in range(free - len(chosen)):
+            rest = [i for i in candidates if i not in chosen]
+            if rest:
+                chosen.add(max(rest, key=saving))
         return _CacheSelection(
-            to_cache=always_cache | auto_to_cache,
+            to_cache=always_cache | chosen,
             request_cache_active=request_cache_active,
         )
 
@@ -1167,19 +966,12 @@ class AnthropicProvider(LLMProvider):
                 f"Anthropic supports at most {self._MAX_CACHE_BREAKPOINTS}"
                 " explicit cache breakpoints"
             )
-        tools = kwargs.get("tools")
-        if isinstance(tools, (list, tuple)):
-            tool_block_count = len(tools)
-        else:
-            tool_block_count = 0
         cache_selection = self._select_default_cache_targets(
             kwargs["messages"],
-            system_text,
             always_cache,
             never_cache,
             should_cache_system,
             force_request_cache=user_top_level_cache,
-            prefix_block_count=tool_block_count,
         )
         to_cache = cache_selection.to_cache
         request_cache_active = cache_selection.request_cache_active
