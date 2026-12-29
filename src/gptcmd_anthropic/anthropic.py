@@ -1045,7 +1045,7 @@ class AnthropicProvider(LLMProvider):
 
         try:
             reply = self._anthropic.messages.create(**kwargs)
-        except anthropic.APIError as e:
+        except (anthropic.AnthropicError, TypeError) as e:
             raise CompletionError(str(e)) from e
         return (reply, fallback_cache_write_ttl)
 
